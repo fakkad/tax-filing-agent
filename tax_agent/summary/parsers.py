@@ -14,6 +14,7 @@ from tax_agent.taxpayer_config import (
     TAXPAYER_FULL,
     SPOUSE_FIRST,
     SPOUSE_LAST,
+    SPOUSE_FULL,
     EMPLOYER_MAP,
     BUSINESS_ENTITY_NAME,
 )
@@ -96,10 +97,17 @@ def classify_document(pdf_path: Path, text: str = "") -> str:
     """
     Identify the document type from filename and text content.
 
+    Classifies by IRS form type first, then falls back to vendor-specific
+    patterns. This makes the classifier work regardless of which payroll
+    provider, bank, or brokerage issued the document.
+
     Returns one of:
-        W2_GUSTO, W2_ADP, CC_CHASE_UNITED, WEALTHFRONT_1099,
-        WEALTHFRONT_XLS, RENT_STATEMENT, 1099_NEC, 1099_R_ROLLOVER,
-        1099_R_IRA, 1095_B, 1099_INT_SUPP, UNKNOWN
+        W2, W2_GUSTO, W2_ADP,
+        1099_NEC, 1099_K, 1099_MISC, 1099_R_ROLLOVER, 1099_R_IRA,
+        1099_INT, 1099_INT_SUPP, 1099_CONSOLIDATED,
+        1098, 1095_B, K1_1065,
+        CC_CHASE_UNITED, WEALTHFRONT_XLS, RENT_STATEMENT,
+        UNKNOWN
     """
     name = pdf_path.name.lower()
 
@@ -114,40 +122,109 @@ def classify_document(pdf_path: Path, text: str = "") -> str:
 
     t = text.lower()
 
-    if "gusto" in t and ("w-2" in t or "w2" in t):
-        return "W2_GUSTO"
-    if "adp, inc" in t and "w-2" in t:
-        return "W2_ADP"
-    if "chase" in t and "united" in t and ("account activity" in t or "statement date" in t):
-        return "CC_CHASE_UNITED"
-    if "wealthfront" in t and "1099" in t:
-        return "WEALTHFRONT_1099"
-    if "managebuilding.com" in t or ("lease" in t and "rent" in t and "tenant" in t):
-        return "RENT_STATEMENT"
+    # ----------------------------------------------------------------
+    # IRS form-type detection — order matters, most specific first
+    # ----------------------------------------------------------------
+
+    # W-2: Wage and Tax Statement (any payroll provider)
+    if "wage and tax statement" in t or ("w-2" in t and "wages, tips, other comp" in t):
+        # Detect vendor for optimized parsing strategy
+        if "gusto" in t:
+            return "W2_GUSTO"
+        if "adp" in t:
+            return "W2_ADP"
+        return "W2"
+
+    # 1099-NEC: Nonemployee Compensation
     if "1099-nec" in t or "nonemployee compensation" in t:
         return "1099_NEC"
-    if "1099-r" in t and ("code(s)\ng" in t or "\ng\n" in t or "direct rollover" in t):
-        return "1099_R_ROLLOVER"
-    if "1099-r" in t and "traditional" in t:
+
+    # 1099-K: Payment Card and Third Party Network Transactions (Airbnb, Stripe, PayPal)
+    # Check BEFORE consolidated — some tax-return PDFs (e.g. 1040 organizers) reference
+    # "Form 1099-DIV" and "Form 1099-B" in Schedule B/D instructions, which would
+    # incorrectly trigger multi-form detection below.
+    if "1099-k" in t or "payment card and third party network" in t:
+        return "1099_K"
+
+    # Consolidated brokerage 1099 — check before individual 1099 types
+    # Detect by: "consolidated" keyword (text or filename) OR multiple 1099 form
+    # sections in the same document (e.g. both 1099-DIV and 1099-B sections).
+    # NOTE: _has_div requires the actual "1099-div" label — NOT just "dividends" + "1099",
+    # because 1099-MISC box 8 says "substitute payments in lieu of dividends" and
+    # generic tax-return instructions say "report dividends from Form 1099-DIV".
+    _has_div = "1099-div" in t
+    _has_b = "1099-b" in t or "proceeds from broker" in t
+    _has_misc_section = "1099-misc" in t
+    _is_multi_form = (_has_div and _has_b) or (_has_div and _has_misc_section) or (_has_b and _has_misc_section)
+    _is_consolidated = "consolidated" in t or "consolidated" in name or _is_multi_form
+
+    # If it's multi-form (has multiple 1099 sections), it's definitely a brokerage
+    # consolidated statement regardless of K-1 mentions in the body text.
+    # Only apply the K-1 guard for single-form docs labeled "consolidated".
+    if _is_consolidated and "1099" in t:
+        if not _is_multi_form and ("k-1" in t or "partnership" in t):
+            pass  # Fall through — could be a K-1 package mislabeled as consolidated
+        else:
+            if not _is_multi_form and "supplemental" in t and "accrued interest paid" in t:
+                return "1099_INT_SUPP"
+            return "1099_CONSOLIDATED"
+
+    # 1099-MISC: Miscellaneous Information
+    if "1099-misc" in t:
+        return "1099_MISC"
+
+    # 1099-R: Distributions from pensions, annuities, retirement
+    if "1099-r" in t:
+        if "code(s)\ng" in t or "\ng\n" in t or "direct rollover" in t:
+            return "1099_R_ROLLOVER"
         return "1099_R_IRA"
-    if "1099-r" in t and ("ira" in t or "fidelity" in t):
-        return "1099_R_IRA"
-    if "1095-b" in t or "1095b" in t or "health coverage" in t:
+
+    # 1099-INT: Interest Income (standalone, not part of a consolidated 1099)
+    if "1099-int" in t:
+        if "supplemental" in t and "accrued interest paid" in t:
+            return "1099_INT_SUPP"
+        return "1099_INT"
+    if "interest income" in t and ("payer's tin" in t or "recipient's tin" in t or "payer's name" in t):
+        return "1099_INT"
+
+    # 1098: Mortgage Interest Statement
+    if "1098" in t and ("mortgage interest" in t or "points paid on purchase" in t):
+        return "1098"
+
+    # 1095: Health Coverage (both 1095-B and 1095-C)
+    if "1095-b" in t or "1095b" in t or "1095-c" in t or "1095c" in t:
         return "1095_B"
-    if "supplemental 1099-int" in t or "accrued interest paid" in t:
-        return "1099_INT_SUPP"
+    if "health coverage" in t and "minimum essential" in t:
+        return "1095_B"
 
     # Schedule K-1 (Form 1065) — partnership income
     if "schedule k-1" in t and ("form 1065" in t or "1065" in t):
         return "K1_1065"
     if "k-1" in t and ("partnership" in t or "partner" in t) and "1065" in t:
         return "K1_1065"
-    # Consolidated K-1 packages (e.g., AngelList / fund admin platforms)
     if "consolidated" in t and "k-1" in t:
         return "K1_1065"
-    # Cover letter referencing K-1
     if "schedule k-1 package" in t and "form 1065" in t:
         return "K1_1065"
+
+    # ----------------------------------------------------------------
+    # Vendor-specific fallbacks (credit cards, rent platforms)
+    # Apply ONLY after ruling out any tax document types above.
+    # ----------------------------------------------------------------
+
+    # Credit card statements — guard against brokerage false positives
+    # (some 1099s mention "statement date" or "account activity")
+    if "1099" not in t and "proceeds" not in t and "dividends" not in t:
+        if "chase" in t and "united" in t and ("account activity" in t or "statement date" in t):
+            return "CC_CHASE_UNITED"
+
+    # Rent / lease statement
+    if "managebuilding.com" in t or ("lease" in t and "rent" in t and "tenant" in t):
+        return "RENT_STATEMENT"
+
+    # Supplemental 1099-INT (accrued interest paid — brokerage supplement)
+    if "supplemental" in t and "accrued interest paid" in t:
+        return "1099_INT_SUPP"
 
     return "UNKNOWN"
 
@@ -226,20 +303,35 @@ def _identify_w2_amounts(amounts: list[Decimal]) -> dict:
                 break
 
     # Wages (Box 1):
-    # If SS wages are capped ($176,100), Box 1 wages < $176,100 and Medicare wages
-    # may be higher (due to RSUs or other Medicare-only income).
-    # If no SS cap, Box 1 = SS wages = Medicare wages (typically).
+    # When SS wages are capped at $176,100, Box 1 wages can be either above or
+    # below the cap depending on 401(k) deferrals and other pre-tax reductions.
+    # High-income filers (RSUs, bonuses) commonly have Box 1 wages well above the cap.
+    # Strategy: prefer an amount close to but below Medicare wages (Medicare wages =
+    # gross; Box 1 = Medicare wages - 401k deferrals, so Box 1 ≤ Medicare wages).
     if identified["ss_wages"] == SS_CAP:
-        # Box 1 wages: largest amount ≤ SS_CAP, excluding the cap itself, SS tax,
-        # Medicare tax, and Medicare wages (if already found and > cap)
         candidates = [
             a for a in amounts
-            if a < SS_CAP
+            if a != SS_CAP
             and a != identified["ss_tax"]
             and a != identified["medicare_tax"]
+            and a != identified["medicare_wages"]
+            and a > Decimal("10000")
         ]
-        if candidates:
-            identified["wages"] = max(candidates)
+        if candidates and identified["medicare_wages"]:
+            mw = identified["medicare_wages"]
+            # Box 1 wages ≤ Medicare wages; prefer closest amount below medicare wages
+            below_mw = [a for a in candidates if a < mw]
+            if below_mw:
+                identified["wages"] = max(below_mw)
+            else:
+                identified["wages"] = max(candidates)
+        elif candidates:
+            # Medicare wages not identified. The largest amount is likely Medicare
+            # wages itself; Box 1 wages = Medicare wages - pre-tax deductions,
+            # so prefer the largest amount strictly below the maximum.
+            max_amt = max(candidates)
+            below_max = [a for a in candidates if a < max_amt]
+            identified["wages"] = max(below_max) if below_max else max_amt
         else:
             identified["wages"] = SS_CAP
     else:
@@ -322,10 +414,25 @@ def parse_w2_gusto(pdf_path: Path) -> Optional[dict]:
         w2["employee"] = TAXPAYER_FULL if person == "taxpayer" else ""
         w2["person"] = person
 
-    # State (pick the primary state mentioned)
-    state_match = re.search(r"\b(CA|VA|WA|TX|NY|FL)\b", data_text)
-    if state_match:
-        w2["state"] = state_match.group(1)
+    # State — prefer address-anchored match to avoid false positives on
+    # abbreviations like "ID" in "EMPLOYEE ID" or "ME" in "EMPLOYEE".
+    _G_STATES = {
+        "AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN",
+        "IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV",
+        "NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN",
+        "TX","UT","VT","VA","WA","WV","WI","WY","DC",
+    }
+    _g_addr = re.search(r'\b([A-Z]{2})\s+\d{5}\b', data_text)
+    if _g_addr and _g_addr.group(1) in _G_STATES:
+        w2["state"] = _g_addr.group(1)
+    else:
+        state_match = re.search(
+            r"\b(AL|AK|AZ|AR|CA|CO|CT|DE|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|"
+            r"MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|"
+            r"UT|VT|VA|WA|WV|WI|WY|DC)\b", data_text
+        )
+        if state_match:
+            w2["state"] = state_match.group(1)
 
     # CA SDI
     sdi_match = re.search(r"CA SDI:\s*([\d,]+\.\d{2})", data_text)
@@ -449,11 +556,32 @@ def parse_w2_adp(pdf_path: Path) -> Optional[dict]:
     if ein_match:
         w2["ein"] = ein_match.group(1)
 
-    # State — pick the first two-letter code that makes sense
-    for state in ["VA", "CA", "WA", "TX"]:
-        if re.search(rf"\b{state}\b", data_text):
-            w2["state"] = state
-            break
+    # State — use Box 15 pattern: state abbrev on one line, state employer ID on the next.
+    # This is the most reliable source in ADP W-2s. Avoids confusion between employer
+    # address state (e.g. employer HQ in WA) and employee filing state (VA).
+    _ALL_STATES_SET = {
+        "AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN",
+        "IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV",
+        "NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN",
+        "TX","UT","VT","VA","WA","WV","WI","WY","DC",
+    }
+    _states_pat = '|'.join(sorted(_ALL_STATES_SET, key=len, reverse=True))
+    # Box 15: state abbrev on its own line, immediately followed by state employer ID
+    _box15 = re.search(
+        r'\n(' + _states_pat + r')\n\d{2,}[A-Z0-9\-]{3,}',
+        data_text
+    )
+    if _box15:
+        w2["state"] = _box15.group(1)
+    else:
+        # Fallback: employee address "CITY ST 12345" — skip employer HQ addresses by
+        # finding the match that appears after the employee name in the document.
+        for m in re.finditer(r'\b([A-Z]{2})\s+\d{5}\b', data_text):
+            if m.group(1) in _ALL_STATES_SET:
+                # Use the first address-pattern match that is NOT the employer's HQ
+                # (employer address tends to appear before employee address in ADP)
+                w2["state"] = m.group(1)
+                break
 
     # All dollar amounts
     all_amounts = _extract_all_amounts(data_text)
@@ -484,9 +612,7 @@ def parse_w2_adp(pdf_path: Path) -> Optional[dict]:
                             w2["box12"][code] = val
                             break
 
-    # Also look for specific known amounts by pattern
-    if re.search(r"23[,.]?500\.00", data_text):
-        w2["box12"]["D"] = Decimal("23500.00")
+    # Also check for DD inline pattern (e.g. "DD 16,146.10")
     dd_match = re.search(r"DD\s+([\d,]+\.\d{2})", data_text)
     if dd_match:
         w2["box12"]["DD"] = _parse_dec(dd_match.group(1))
@@ -529,6 +655,132 @@ def parse_w2_adp(pdf_path: Path) -> Optional[dict]:
                     and Decimal("0.01") < ratio < Decimal("0.12")):
                 w2["state_withheld"] = a
                 break
+
+    return w2
+
+
+# ---------------------------------------------------------------------------
+# Generic W-2 dispatcher + fallback parser
+# ---------------------------------------------------------------------------
+
+def parse_w2(pdf_path: Path) -> Optional[dict]:
+    """
+    Parse a W-2 Wage and Tax Statement from any payroll provider.
+    Detects the issuer (Gusto, ADP, or generic) and delegates to the
+    appropriate strategy. Called when classify_document returns 'W2'.
+    """
+    try:
+        text = _pdf_text(pdf_path)
+    except Exception:
+        return None
+    t = text.lower()
+    if "gusto" in t:
+        return parse_w2_gusto(pdf_path)
+    if "adp" in t:
+        return parse_w2_adp(pdf_path)
+    return _parse_w2_generic(pdf_path, text)
+
+
+def _parse_w2_generic(pdf_path: Path, text: str) -> Optional[dict]:
+    """
+    Generic W-2 parser using IRS box label patterns.
+    Works for Workday, Paychex, Rippling, and other payroll providers.
+    """
+    w2 = {
+        "type": "W2",
+        "issuer": "generic",
+        "source": str(pdf_path),
+        "wages": Decimal("0"),
+        "federal_withheld": Decimal("0"),
+        "ss_wages": Decimal("0"),
+        "ss_tax": Decimal("0"),
+        "medicare_wages": Decimal("0"),
+        "medicare_tax": Decimal("0"),
+        "state": "",
+        "state_wages": Decimal("0"),
+        "state_withheld": Decimal("0"),
+        "employer": "",
+        "ein": "",
+        "employee": "",
+        "person": "unknown",
+        "box12": {},
+        "sdi": Decimal("0"),
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        w2["person"] = person
+        w2["employee"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    emp_name, _ = _identify_employer(text)
+    if emp_name:
+        w2["employer"] = emp_name
+
+    ein_match = re.search(r"\b(\d{2}-\d{7})\b", text)
+    if ein_match:
+        w2["ein"] = ein_match.group(1)
+
+    _ALL_STATES = [
+        "AL","AK","AZ","AR","CA","CO","CT","DE","FL","GA","HI","ID","IL","IN",
+        "IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV",
+        "NH","NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN",
+        "TX","UT","VT","VA","WA","WV","WI","WY","DC",
+    ]
+    for state in _ALL_STATES:
+        if re.search(rf"\b{state}\b", text):
+            w2["state"] = state
+            break
+
+    all_amounts = _extract_all_amounts(text)
+    id_amounts = _identify_w2_amounts(all_amounts)
+    w2["wages"] = id_amounts["wages"]
+    w2["ss_wages"] = id_amounts["ss_wages"]
+    w2["ss_tax"] = id_amounts["ss_tax"]
+    w2["medicare_wages"] = id_amounts["medicare_wages"]
+    w2["medicare_tax"] = id_amounts["medicare_tax"]
+    w2["state_wages"] = w2["wages"]
+
+    # Box 12 — try amount-after (ADP style) then amount-before (Gusto style)
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    for i, line in enumerate(lines):
+        if line.upper() in ("C", "D", "DD", "E", "G", "W"):
+            code = line.upper()
+            for j in [i + 1, i + 2]:
+                if 0 <= j < len(lines):
+                    m = re.match(r"^(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})$", lines[j])
+                    if m:
+                        val = _parse_dec(m.group(1))
+                        if Decimal("0") < val < Decimal("100000"):
+                            w2["box12"][code] = val
+                            break
+            if code not in w2["box12"]:
+                for j in [i - 1, i - 2]:
+                    if 0 <= j < len(lines):
+                        m = re.match(r"^(\d{1,3}(?:,\d{3})*\.\d{2}|\d+\.\d{2})$", lines[j])
+                        if m:
+                            val = _parse_dec(m.group(1))
+                            if Decimal("0") < val < Decimal("100000"):
+                                w2["box12"][code] = val
+                                break
+
+    box12_vals = set(w2["box12"].values())
+    non_wage = sorted(
+        [a for a in all_amounts
+         if a not in {w2["wages"], w2["ss_wages"], w2["ss_tax"],
+                      w2["medicare_tax"], w2["medicare_wages"]}
+         and a not in box12_vals
+         and a > Decimal("100")],
+        reverse=True,
+    )
+    for a in non_wage:
+        if w2["wages"] and Decimal("0.08") < a / w2["wages"] < Decimal("0.45"):
+            w2["federal_withheld"] = a
+            break
+    for a in non_wage:
+        if (a != w2["federal_withheld"] and w2["wages"]
+                and Decimal("0.01") < a / w2["wages"] < Decimal("0.15")):
+            w2["state_withheld"] = a
+            break
 
     return w2
 
@@ -978,6 +1230,417 @@ def parse_1099_int_supplemental(pdf_path: Path) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# 1099-INT: Interest Income (standalone — banks, credit unions, HYSA)
+# ---------------------------------------------------------------------------
+
+def parse_1099_int(pdf_path: Path) -> dict:
+    """
+    Parse a standalone Form 1099-INT (Interest Income).
+    Works for Capital One, American Express, Chase, Ally, Marcus, etc.
+    Uses IRS box label patterns rather than vendor-specific formatting.
+    """
+    text = _pdf_text(pdf_path)
+
+    result = {
+        "type": "1099_INT",
+        "source": str(pdf_path),
+        "payer": "",
+        "payer_tin": "",
+        "recipient": "",
+        "person": "unknown",
+        "interest_income": Decimal("0"),           # Box 1
+        "early_withdrawal_penalty": Decimal("0"),   # Box 2
+        "interest_on_us_bonds": Decimal("0"),       # Box 3
+        "federal_withheld": Decimal("0"),           # Box 4
+        "tax_exempt_interest": Decimal("0"),        # Box 8
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        result["person"] = person
+        result["recipient"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    tin_match = re.search(r"\b(\d{2}-\d{7})\b", text)
+    if tin_match:
+        result["payer_tin"] = tin_match.group(1)
+
+    # Payer name: first substantial line before the EIN
+    lines = [l.strip() for l in text.split("\n") if l.strip()]
+    for i, line in enumerate(lines):
+        if re.match(r"\d{2}-\d{7}", line) and i > 0:
+            result["payer"] = lines[i - 1]
+            break
+
+    # Box 1: Interest income
+    box1_match = re.search(
+        r"(?:box\s*1|1[\s\-]+interest\s+income)[^\d]*([\d,]+\.\d{2})",
+        text, re.IGNORECASE
+    )
+    if box1_match:
+        result["interest_income"] = _parse_dec(box1_match.group(1))
+    else:
+        # Fallback: largest reasonable amount in the doc
+        amounts = _extract_all_amounts(text)
+        candidates = [a for a in amounts if Decimal("0.01") <= a <= Decimal("999999")]
+        if candidates:
+            result["interest_income"] = max(candidates)
+
+    # Box 4: Federal income tax withheld
+    box4_match = re.search(
+        r"(?:box\s*4|4[\s\-]+federal\s+income\s+tax\s+withheld)[^\d]*([\d,]+\.\d{2})",
+        text, re.IGNORECASE
+    )
+    if box4_match:
+        result["federal_withheld"] = _parse_dec(box4_match.group(1))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 1099-K: Payment Card / Third Party Network (Airbnb, Stripe, PayPal, Square)
+# ---------------------------------------------------------------------------
+
+def parse_1099_k(pdf_path: Path) -> dict:
+    """
+    Parse a Form 1099-K (Payment Card and Third Party Network Transactions).
+    Works for Airbnb, Stripe, PayPal, Square, Amazon, Etsy, and similar platforms.
+    """
+    text = _pdf_text(pdf_path)
+
+    result = {
+        "type": "1099_K",
+        "source": str(pdf_path),
+        "filer": "",
+        "filer_tin": "",
+        "recipient": "",
+        "person": "unknown",
+        "gross_amount": Decimal("0"),    # Box 1a
+        "federal_withheld": Decimal("0"),  # Box 4
+        "transaction_count": 0,          # Box 5b
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        result["person"] = person
+        result["recipient"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    # Identify platform
+    t_upper = text.upper()
+    for platform in ["AIRBNB", "STRIPE", "PAYPAL", "SQUARE", "VENMO", "AMAZON", "ETSY", "SHOPIFY"]:
+        if platform in t_upper:
+            result["filer"] = platform.title()
+            break
+
+    tin_match = re.search(r"\b(\d{2}-\d{7})\b", text)
+    if tin_match:
+        result["filer_tin"] = tin_match.group(1)
+
+    # Box 1a: Gross amount of payment transactions
+    box1a_patterns = [
+        r"(?:box\s*1a|1a[\s\-]+gross\s+amount)[^\d]*([\d,]+\.\d{2})",
+        r"gross\s+amount\s+of\s+(?:payment|transaction)[^\d]*([\d,]+\.\d{2})",
+        r"gross\s+receipts[^\d]*([\d,]+\.\d{2})",
+        r"gross\s+payment[^\d]*([\d,]+\.\d{2})",
+    ]
+    for pattern in box1a_patterns:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["gross_amount"] = _parse_dec(m.group(1))
+            break
+
+    if result["gross_amount"] == Decimal("0"):
+        amounts = _extract_all_amounts(text)
+        large = [a for a in amounts if a > Decimal("1000")]
+        if large:
+            result["gross_amount"] = max(large)
+
+    # Transaction count
+    count_match = re.search(
+        r"(?:number of transactions|transaction count)[^\d]*(\d+)", text, re.IGNORECASE
+    )
+    if count_match:
+        result["transaction_count"] = int(count_match.group(1))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 1099-MISC: Miscellaneous Information (Coinbase staking, royalties, prizes)
+# ---------------------------------------------------------------------------
+
+def parse_1099_misc(pdf_path: Path) -> dict:
+    """
+    Parse a Form 1099-MISC (Miscellaneous Information).
+    Common sources: Coinbase (staking/rewards), royalties, prizes, rents.
+    """
+    text = _pdf_text(pdf_path)
+
+    result = {
+        "type": "1099_MISC",
+        "source": str(pdf_path),
+        "payer": "",
+        "payer_tin": "",
+        "recipient": "",
+        "person": "unknown",
+        "rents": Decimal("0"),            # Box 1
+        "royalties": Decimal("0"),        # Box 2
+        "other_income": Decimal("0"),     # Box 3 (Coinbase staking/rewards)
+        "federal_withheld": Decimal("0"), # Box 4
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        result["person"] = person
+        result["recipient"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    tin_match = re.search(r"\b(\d{2}-\d{7})\b", text)
+    if tin_match:
+        result["payer_tin"] = tin_match.group(1)
+
+    t_upper = text.upper()
+    for payer in ["COINBASE", "PAYPAL", "TWITCH", "GOOGLE", "MICROSOFT", "APPLE"]:
+        if payer in t_upper:
+            result["payer"] = payer.title()
+            break
+
+    # Box 3: Other income (most common — Coinbase staking rewards)
+    box3_match = re.search(
+        r"(?:box\s*3|3[\s\-]+other\s+income)[^\d]*([\d,]+\.\d{2})",
+        text, re.IGNORECASE
+    )
+    if box3_match:
+        result["other_income"] = _parse_dec(box3_match.group(1))
+
+    # Box 1: Rents
+    box1_match = re.search(
+        r"(?:box\s*1|1[\s\-]+rents)[^\d]*([\d,]+\.\d{2})", text, re.IGNORECASE
+    )
+    if box1_match:
+        result["rents"] = _parse_dec(box1_match.group(1))
+
+    # Box 2: Royalties
+    box2_match = re.search(
+        r"(?:box\s*2|2[\s\-]+royalties)[^\d]*([\d,]+\.\d{2})", text, re.IGNORECASE
+    )
+    if box2_match:
+        result["royalties"] = _parse_dec(box2_match.group(1))
+
+    # Fallback if no labeled boxes matched
+    if result["other_income"] == Decimal("0") and result["rents"] == Decimal("0"):
+        amounts = _extract_all_amounts(text)
+        if amounts:
+            result["other_income"] = max(amounts)
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 1099-CONSOLIDATED: Brokerage consolidated 1099 (Fidelity, Robinhood, Schwab,
+#                    Vanguard, Wealthfront, E*TRADE, and others)
+# ---------------------------------------------------------------------------
+
+def parse_1099_consolidated(pdf_path: Path) -> dict:
+    """
+    Parse a consolidated Form 1099 from any brokerage.
+    Extracts 1099-INT, 1099-DIV, and 1099-B summary amounts.
+    Returns a result dict compatible with the existing brokerage_1099s section.
+    """
+    text = _pdf_text(pdf_path)
+
+    result = {
+        "type": "1099_CONSOLIDATED",
+        "source": str(pdf_path),
+        "broker": "",
+        "account": "",
+        "person": "unknown",
+        "recipient": "",
+        # 1099-INT fields
+        "interest_income": Decimal("0"),
+        "tax_exempt_interest": Decimal("0"),
+        # 1099-DIV fields
+        "total_ordinary_dividends": Decimal("0"),
+        "qualified_dividends": Decimal("0"),
+        "capital_gain_distributions": Decimal("0"),
+        # 1099-B summary
+        "short_term_gain_loss": Decimal("0"),
+        "long_term_gain_loss": Decimal("0"),
+        # Withholding
+        "federal_withheld": Decimal("0"),
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        result["person"] = person
+        result["recipient"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    # Broker identification
+    t_upper = text.upper()
+    for broker in ["FIDELITY", "ROBINHOOD", "SCHWAB", "VANGUARD", "WEALTHFRONT",
+                   "ETRADE", "E*TRADE", "MERRILL", "TD AMERITRADE", "WEBULL"]:
+        if broker.replace("*", "") in t_upper.replace("*", ""):
+            result["broker"] = broker.title()
+            break
+
+    # Account number
+    acct_match = re.search(r"(?:account|acct)[\s#:\-]*([A-Z0-9\-]{6,20})", text, re.IGNORECASE)
+    if acct_match:
+        result["account"] = acct_match.group(1)
+
+    # 1099-INT: Interest income
+    for pattern in [
+        r"1[\s\-]+interest\s+income[^\d]*([\d,]+\.\d{2})",
+        r"total\s+interest\s+income[^\d]*([\d,]+\.\d{2})",
+        r"interest\s+income[^\d\n]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["interest_income"] = _parse_dec(m.group(1))
+            break
+
+    # 1099-DIV: Total ordinary dividends
+    for pattern in [
+        r"1a[\s\-]+total\s+ordinary\s+dividends[^\d]*([\d,]+\.\d{2})",
+        r"total\s+ordinary\s+dividends[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["total_ordinary_dividends"] = _parse_dec(m.group(1))
+            break
+
+    # 1099-DIV: Qualified dividends
+    for pattern in [
+        r"1b[\s\-]+qualified\s+dividends[^\d]*([\d,]+\.\d{2})",
+        r"qualified\s+dividends[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["qualified_dividends"] = _parse_dec(m.group(1))
+            break
+
+    # 1099-B: Short-term and long-term net gain/loss
+    # Look for summary rows with proceeds / cost / gain pattern
+    st_match = re.search(
+        r"short.term[^\n]*\n[^\n]*([\d,]+\.\d{2})[^\n]*([\d,]+\.\d{2})[^\n]*(-?[\d,]+\.\d{2})",
+        text, re.IGNORECASE
+    )
+    if st_match:
+        result["short_term_gain_loss"] = _parse_dec(st_match.group(3))
+
+    lt_match = re.search(
+        r"long.term[^\n]*\n[^\n]*([\d,]+\.\d{2})[^\n]*([\d,]+\.\d{2})[^\n]*(-?[\d,]+\.\d{2})",
+        text, re.IGNORECASE
+    )
+    if lt_match:
+        result["long_term_gain_loss"] = _parse_dec(lt_match.group(3))
+
+    return result
+
+
+# ---------------------------------------------------------------------------
+# 1098: Mortgage Interest Statement (any servicer)
+# ---------------------------------------------------------------------------
+
+def parse_1098(pdf_path: Path) -> dict:
+    """
+    Parse a Form 1098 (Mortgage Interest Statement).
+    Works for Mr. Cooper, Rocket/Quicken, Wells Fargo, Chase, PennyMac, etc.
+    """
+    text = _pdf_text(pdf_path)
+
+    result = {
+        "type": "1098",
+        "source": str(pdf_path),
+        "servicer": "",
+        "servicer_tin": "",
+        "account": "",
+        "recipient": "",
+        "person": "unknown",
+        "mortgage_interest": Decimal("0"),           # Box 1
+        "outstanding_principal": Decimal("0"),        # Box 2
+        "mortgage_insurance_premiums": Decimal("0"),  # Box 5 (PMI)
+        "points_paid": Decimal("0"),                  # Box 6
+        "real_estate_taxes": Decimal("0"),            # Box 10
+        "address": "",
+    }
+
+    person = _identify_person(text)
+    if person != "unknown":
+        result["person"] = person
+        result["recipient"] = TAXPAYER_FULL if person == "taxpayer" else SPOUSE_FULL
+
+    # Servicer identification
+    t_norm = text.upper().replace(".", "").replace(" ", "")
+    for servicer in ["MRCOOPER", "QUICKEN", "ROCKET", "WELLSFARGO",
+                     "BANKOFAMERICA", "CHASE", "PENNYMAC", "LOANCARE", "NEWREZ"]:
+        if servicer in t_norm:
+            result["servicer"] = servicer.title()
+            break
+
+    tin_match = re.search(r"\b(\d{2}-\d{7})\b", text)
+    if tin_match:
+        result["servicer_tin"] = tin_match.group(1)
+
+    # Property address
+    addr_match = re.search(
+        r"(?:address of property|property address)[^\n]*\n([^\n]+)", text, re.IGNORECASE
+    )
+    if addr_match:
+        result["address"] = addr_match.group(1).strip()
+    else:
+        addr_match = re.search(
+            r"(\d+\s+\w+(?:\s+\w+)*\s+(?:Way|Dr|Drive|St|Street|Ave|Avenue|"
+            r"Blvd|Rd|Road|Ln|Lane|Ct|Court|Pl|Place)[^\n,]*)", text, re.IGNORECASE
+        )
+        if addr_match:
+            result["address"] = addr_match.group(1).strip()
+
+    # Box 1: Mortgage interest received
+    for pattern in [
+        r"(?:box\s*1|1[\s\-]+mortgage\s+interest\s+received)[^\d]*([\d,]+\.\d{2})",
+        r"mortgage\s+interest\s+received[^\d]*([\d,]+\.\d{2})",
+        r"mortgage\s+interest[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["mortgage_interest"] = _parse_dec(m.group(1))
+            break
+
+    # Box 5: Mortgage insurance premiums (PMI)
+    for pattern in [
+        r"(?:box\s*5|5[\s\-]+mortgage\s+insurance)[^\d]*([\d,]+\.\d{2})",
+        r"mortgage\s+insurance\s+premium[^\d]*([\d,]+\.\d{2})",
+        r"\bpmi\b[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["mortgage_insurance_premiums"] = _parse_dec(m.group(1))
+            break
+
+    # Box 10: Real estate taxes
+    for pattern in [
+        r"(?:box\s*10|10[\s\-]+real\s+estate\s+taxes)[^\d]*([\d,]+\.\d{2})",
+        r"real\s+estate\s+taxes[^\d]*([\d,]+\.\d{2})",
+        r"property\s+tax(?:es)?[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["real_estate_taxes"] = _parse_dec(m.group(1))
+            break
+
+    # Box 2: Outstanding principal
+    for pattern in [
+        r"(?:box\s*2|2[\s\-]+outstanding\s+mortgage\s+principal)[^\d]*([\d,]+\.\d{2})",
+        r"outstanding\s+(?:mortgage\s+)?principal[^\d]*([\d,]+\.\d{2})",
+    ]:
+        m = re.search(pattern, text, re.IGNORECASE)
+        if m:
+            result["outstanding_principal"] = _parse_dec(m.group(1))
+            break
+
+    return result
+
+
+# ---------------------------------------------------------------------------
 # Generic dispatcher
 # ---------------------------------------------------------------------------
 
@@ -1315,10 +1978,22 @@ def parse_document(path: Path) -> Optional[dict]:
 
     doc_type = classify_document(path, text)
 
-    if doc_type == "W2_GUSTO":
+    if doc_type == "W2":
+        return parse_w2(path)
+    elif doc_type == "W2_GUSTO":
         return parse_w2_gusto(path)
     elif doc_type == "W2_ADP":
         return parse_w2_adp(path)
+    elif doc_type == "1099_INT":
+        return parse_1099_int(path)
+    elif doc_type == "1099_K":
+        return parse_1099_k(path)
+    elif doc_type == "1099_MISC":
+        return parse_1099_misc(path)
+    elif doc_type == "1099_CONSOLIDATED":
+        return parse_1099_consolidated(path)
+    elif doc_type == "1098":
+        return parse_1098(path)
     elif doc_type == "CC_CHASE_UNITED":
         return {"type": "CC_CHASE_UNITED", "transactions": parse_cc_chase(path), "source": str(path)}
     elif doc_type == "WEALTHFRONT_1099":

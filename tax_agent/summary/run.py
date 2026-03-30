@@ -73,6 +73,10 @@ def _aggregate_parsed_documents(parsed: dict[str, dict]) -> dict:
     capital_gains_xls = []
     rollover_1099s = []
     interest_supplemental = []
+    interest_1099s = []       # standalone 1099-INT (banks, HYSA)
+    income_1099k = []         # 1099-K (Airbnb, Stripe, PayPal)
+    income_1099misc = []      # 1099-MISC (Coinbase staking, royalties)
+    mortgage_1098 = []        # 1098 (mortgage interest)
     k1_partnerships = []
     open_questions = []
 
@@ -128,6 +132,21 @@ def _aggregate_parsed_documents(parsed: dict[str, dict]) -> dict:
             if "error" not in result:
                 capital_gains_xls.append(result)
 
+        elif doc_type == "1099_CONSOLIDATED":
+            brokerage_1099s.append(result)
+
+        elif doc_type == "1099_INT":
+            interest_1099s.append(result)
+
+        elif doc_type == "1099_K":
+            income_1099k.append(result)
+
+        elif doc_type == "1099_MISC":
+            income_1099misc.append(result)
+
+        elif doc_type == "1098":
+            mortgage_1098.append(result)
+
         elif doc_type == "1099_INT_SUPP":
             interest_supplemental.append(result)
 
@@ -174,6 +193,10 @@ def _aggregate_parsed_documents(parsed: dict[str, dict]) -> dict:
             "rollover_1099s": rollover_1099s,
             "interest_supplemental": interest_supplemental,
         },
+        "interest_1099s": interest_1099s,
+        "income_1099k": income_1099k,
+        "income_1099misc": income_1099misc,
+        "mortgage_1098": mortgage_1098,
         "k1_partnerships": k1_partnerships,
         "_open_questions": open_questions,
     }
@@ -221,6 +244,31 @@ def _registry_entry(path: str, file_info: dict, result: dict, parsed_at: str) ->
             )
         elif dt == "1099_INT_SUPP":
             contributed_parts.append("Accrued interest paid data")
+        elif dt == "1099_INT":
+            interest = _dec(result.get("interest_income", 0))
+            contributed_parts.append(f"Interest income ${interest:,.2f}")
+        elif dt == "1099_K":
+            gross = _dec(result.get("gross_amount", 0))
+            filer = result.get("filer", "")
+            contributed_parts.append(f"1099-K gross {filer}: ${gross:,.2f}")
+        elif dt == "1099_MISC":
+            other = _dec(result.get("other_income", 0))
+            rents = _dec(result.get("rents", 0))
+            amt = other or rents
+            contributed_parts.append(f"1099-MISC income: ${amt:,.2f}")
+        elif dt == "1099_CONSOLIDATED":
+            interest = _dec(result.get("interest_income", 0))
+            div = _dec(result.get("total_ordinary_dividends", 0))
+            broker = result.get("broker", "")
+            parts = []
+            if interest:
+                parts.append(f"Interest ${interest:,.2f}")
+            if div:
+                parts.append(f"Dividends ${div:,.2f}")
+            contributed_parts.append(f"{broker}: " + (", ".join(parts) if parts else "consolidated 1099"))
+        elif dt == "1098":
+            interest = _dec(result.get("mortgage_interest", 0))
+            contributed_parts.append(f"Mortgage interest ${interest:,.2f}")
         elif dt == "K1_1065":
             partnerships = result.get("partnerships", [])
             for p in partnerships:

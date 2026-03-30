@@ -414,6 +414,88 @@ def generate_markdown(
             )
         lines.append("")
 
+    # ── Interest Income (standalone 1099-INT) ────────────────────────────────
+    interest_1099s = tax_data.get("interest_1099s", [])
+    if interest_1099s:
+        lines += ["### Interest Income (1099-INT)", ""]
+        total_interest = Decimal("0")
+        for doc in interest_1099s:
+            amt = doc.get("interest_income", Decimal("0"))
+            total_interest += amt
+            payer = doc.get("payer", "—") or Path(doc.get("source", "")).stem
+            lines.append(
+                f"- **{payer}**: {_fmt(amt)}  "
+                f"*(Source: `{Path(doc.get('source', '')).name}`)*"
+            )
+        lines += [f"**Total interest income: {_fmt(total_interest)}**", ""]
+
+    # ── 1099-K Income ─────────────────────────────────────────────────────────
+    income_1099k = tax_data.get("income_1099k", [])
+    if income_1099k:
+        lines += ["### 1099-K Income (Payment Platforms)", ""]
+        for doc in income_1099k:
+            gross = doc.get("gross_amount", Decimal("0"))
+            filer = doc.get("filer", "—") or Path(doc.get("source", "")).stem
+            txn_count = doc.get("transaction_count", 0)
+            count_str = f", {txn_count} transactions" if txn_count else ""
+            lines.append(
+                f"- **{filer}**: {_fmt(gross)}{count_str}  "
+                f"*(Source: `{Path(doc.get('source', '')).name}`)*"
+            )
+        lines += [
+            "",
+            "> ⚠️ *1099-K gross receipts include platform fees and refunds. "
+            "Net income (after expenses) is what's taxable — reconcile with business records.*",
+            "",
+        ]
+
+    # ── 1099-MISC Income ──────────────────────────────────────────────────────
+    income_1099misc = tax_data.get("income_1099misc", [])
+    if income_1099misc:
+        lines += ["### 1099-MISC Income", ""]
+        for doc in income_1099misc:
+            other = doc.get("other_income", Decimal("0"))
+            rents = doc.get("rents", Decimal("0"))
+            royalties = doc.get("royalties", Decimal("0"))
+            payer = doc.get("payer", "—") or Path(doc.get("source", "")).stem
+            if other:
+                lines.append(
+                    f"- **{payer}** (Box 3 Other Income): {_fmt(other)}  "
+                    f"*(Source: `{Path(doc.get('source', '')).name}`)*"
+                )
+            if rents:
+                lines.append(f"- **{payer}** (Box 1 Rents): {_fmt(rents)}")
+            if royalties:
+                lines.append(f"- **{payer}** (Box 2 Royalties): {_fmt(royalties)}")
+        lines.append("")
+
+    # ── 1098 Mortgage Interest ────────────────────────────────────────────────
+    mortgage_1098 = tax_data.get("mortgage_1098", [])
+    if mortgage_1098:
+        lines += ["### Mortgage Interest (Form 1098)", ""]
+        for doc in mortgage_1098:
+            servicer = doc.get("servicer", "—") or Path(doc.get("source", "")).stem
+            interest = doc.get("mortgage_interest", Decimal("0"))
+            pmi = doc.get("mortgage_insurance_premiums", Decimal("0"))
+            taxes = doc.get("real_estate_taxes", Decimal("0"))
+            address = doc.get("address", "")
+            if address:
+                lines.append(f"**Property:** {address}  ")
+            lines += [
+                f"- Mortgage interest (Box 1): {_fmt(interest)}",
+            ]
+            if pmi:
+                lines.append(f"- Mortgage insurance premiums / PMI (Box 5): {_fmt(pmi)}")
+            if taxes:
+                lines.append(f"- Real estate taxes paid (Box 10): {_fmt(taxes)}")
+            lines += [
+                f"  *(Source: `{Path(doc.get('source', '')).name}`, servicer: {servicer})*",
+                "",
+                "> ⚠️ *Mortgage interest and PMI are only deductible if you itemize. "
+                "Compare itemized total to standard deduction before deciding.*",
+                "",
+            ]
+
     # ── Schedule K-1 Partnership Income ──────────────────────────────────────
     k1_partnerships = tax_data.get("k1_partnerships", [])
     if k1_partnerships:
