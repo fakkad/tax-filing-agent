@@ -1,0 +1,43 @@
+# Tax documents (contain PII - never commit)
+Tax Documents/*.pdf
+Tax Documents/*.xls
+Tax Documents/*.xlsx
+Tax Documents/*.csv
+Business Expenses/*.pdf
+Business Expenses/*.xls
+Business Expenses/*.xlsx
+Business Expenses/*.csv
+Health Coverage/*.pdf
+
+# Generated output (contains PII from parsed documents)
+output/TAX_SUMMARY_*.md
+output/summary_data.json
+output/summary_state.json
+output/filled_forms/*.pdf
+output/*.pdf
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+dist/
+build/
+venv/
+.venv/
+*.egg
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Personal files - never commit
+tax_agent/taxpayer_config.py
+taxpayer_config.yaml
+*.docx

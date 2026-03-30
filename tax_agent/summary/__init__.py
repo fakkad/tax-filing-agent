@@ -1,0 +1,1 @@
+"""Tax Summary Generator module."""
