@@ -41,3 +41,13 @@ Thumbs.db
 tax_agent/taxpayer_config.py
 taxpayer_config.yaml
 *.docx
+
+# Secrets - never commit (defensive; public repo)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+credentials.json
+secrets.json
